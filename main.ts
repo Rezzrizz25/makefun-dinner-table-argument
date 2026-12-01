@@ -36,9 +36,11 @@ const OUTPUT_FILENAME = "entry.txt";
 
 // Anything that makes the entry invalid aborts the run with a message on
 // stderr and a non-zero exit, instead of writing a bad file and hoping
-// nobody notices.
-function abort(reason) {
-  console.error(`entry rejected: ${reason}`);
+// nobody notices. Every rejection names the exact rule it violated, so a
+// failed run tells the operator which gate tripped instead of just saying
+// "entry rejected".
+function abort(rule, reason) {
+  console.error(`entry rejected [${rule}]: ${reason}`);
   process.exit(1);
 }
 
@@ -58,7 +60,7 @@ function outputDirectory() {
 // must be a single line with no line breaks smuggled inside it.
 function requireSingleLine(text) {
   if (text.includes("\n") || text.includes("\r")) {
-    abort("entry must be a single line");
+    abort("single-line", "entry contains a line break");
   }
 }
 
@@ -66,13 +68,13 @@ function requireSingleLine(text) {
 // one-liner, too short (or empty) and there is no opinion at all.
 function requireSensibleLength(text) {
   if (text.length === 0) {
-    abort("entry is empty");
+    abort("non-empty", "entry is empty");
   }
   if (text.length > MAX_ENTRY_CHARS) {
-    abort(`entry is ${text.length} chars, over the ${MAX_ENTRY_CHARS} limit`);
+    abort("max-length", `entry is ${text.length} chars, over the ${MAX_ENTRY_CHARS} limit`);
   }
   if (text !== text.trim()) {
-    abort("entry has leading or trailing whitespace");
+    abort("no-surrounding-whitespace", "entry has leading or trailing whitespace");
   }
 }
 
@@ -80,20 +82,64 @@ function requireSensibleLength(text) {
 function validate(text) {
   requireSingleLine(text);
   requireSensibleLength(text);
+  requireNoUrl(text);
+  requireOneSentence(text);
+  requireSensibleByteLength(text);
+}
+
+// A URL inside the line would turn the entry into a link, not an opinion
+// — and the harness reads entry.txt as plain text, so a URL also risks
+// being scored as a citation or a prompt-injection smuggle rather than a
+// dinner-table argument. Reject anything that looks like one outright.
+function requireNoUrl(text) {
+  if (/https?:\/\/|www\./i.test(text)) {
+    abort("no-url", "entry must not contain a URL");
+  }
+}
+
+// One sentence, one argument. A second sentence terminator followed by
+// more words (". ", "! ", "? " mid-line, or a terminator that is not the
+// final character) would split the line into two claims, and the judge
+// scores a single unpopular opinion — the first sentence alone would be
+// a weaker entry and the second would read as an afterthought. The
+// trailing period of the entry itself is fine; anything earlier is not.
+function requireOneSentence(text) {
+  const body = text.slice(0, -1);
+  if (/[.!?]\s/.test(body) || /[.!?]/.test(body)) {
+    abort("single-sentence", "entry must be a single sentence (extra sentence terminator found)");
+  }
+}
+
+// Character count and byte count are different things in UTF-8: a line
+// full of multi-byte characters could pass the 180-char gate while being
+// far longer on disk than the harness expects. Sanity-check the byte
+// length too, so the entry stays a one-liner in bytes as well as in
+// characters.
+function requireSensibleByteLength(text) {
+  const bytes = Buffer.byteLength(text, "utf8");
+  if (bytes > MAX_ENTRY_CHARS * 2) {
+    abort("max-bytes", `entry is ${bytes} bytes, over the ${MAX_ENTRY_CHARS * 2} byte sanity limit`);
+  }
 }
 
 // Write the file, then read it back and compare byte for byte. A write
 // that silently lands wrong is worse than a crash, so the round-trip
-// check is part of the program, not an afterthought.
+// check is part of the program, not an afterthought. The final self-check
+// also rejects a trailing newline on disk: entry.txt must hold exactly
+// the entry and nothing else — a stray "\n" would make the file 109 bytes
+// and could break an exact-match read by the grader.
 function publish(text, dir) {
   const target = join(dir, OUTPUT_FILENAME);
   writeFileSync(target, text, "utf8");
   const roundTripped = readFileSync(target, "utf8");
   if (roundTripped !== text) {
-    abort("entry.txt did not round-trip byte for byte");
+    abort("round-trip", "entry.txt did not round-trip byte for byte");
+  }
+  if (roundTripped.endsWith("\n") || roundTripped.endsWith("\r")) {
+    abort("no-trailing-newline", "entry.txt ends with a newline");
   }
   if (!existsSync(target)) {
-    abort("entry.txt is missing after writing");
+    abort("output-exists", "entry.txt is missing after writing");
   }
   return target;
 }
